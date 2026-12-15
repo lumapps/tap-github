@@ -7,12 +7,13 @@ from unittest.mock import patch
 import pytest
 from bs4 import BeautifulSoup
 from dateutil.parser import isoparse
-from requests import Response
+from requests import Request, Response
 from singer_sdk.exceptions import FatalAPIError, RetriableAPIError
 from singer_sdk.helpers import _catalog as cat_helpers
 from singer_sdk.singerlib import Catalog
 from singer_sdk.streams import RESTStream
 
+from tap_github.authenticator import GitHubTokenAuthenticator, PersonalTokenManager
 from tap_github.organization_streams import ProjectItemsStream
 from tap_github.repository_streams import (
     GitHubRestStream,
@@ -961,3 +962,95 @@ def test_real_since_stream_is_not_filtered(repo_list_config):  # noqa: F811
         kept = list(stream.request_records(context))
 
     assert [row["sha"] for row in kept] == ["old", "new"]
+
+
+def _response(status_code: int, body: bytes) -> Response:
+    response = Response()
+    response.status_code = status_code
+    response._content = body
+    response.url = "https://api.github.com/repos/org/repo/pulls"
+    return response
+
+
+def _stream_with_two_tokens(config: dict, responses: list[Response]):
+    """Return a stream with two tokens and the token of each request it sends."""
+    tap = TapGitHub(config=config)
+    stream = tap.streams["pull_requests"]
+    with patch.object(PersonalTokenManager, "is_valid_token", return_value=True):
+        stream._authenticator = GitHubTokenAuthenticator(
+            auth_token="first",
+            additional_auth_tokens=["second"],
+        )
+    sent_tokens = []
+    pending = list(responses)
+
+    def send(request, **kwargs):
+        sent_tokens.append(request.headers["Authorization"])
+        return pending.pop(0)
+
+    stream.requests_session.send = send
+    return stream, sent_tokens
+
+
+def _send_with_retries(stream) -> Response:
+    """Send one request through the same decorator as `request_records`."""
+    prepared_request = Request("GET", "https://api.github.com/repos/org/repo/pulls")
+    with patch("backoff._sync.time.sleep"):
+        return stream.request_decorator(stream._request)(
+            prepared_request.prepare(), None
+        )
+
+
+def test_server_error_is_retried_with_the_same_token(repo_list_config):  # noqa: F811
+    """A 503 goes through the real backoff decorator and the request runs again.
+
+    The previous `backoff_handler` raised `KeyError: 'e'` here and the
+    extractor stopped on the first retriable error.
+    """
+    stream, sent_tokens = _stream_with_two_tokens(
+        repo_list_config,
+        [
+            _response(503, b'{"message": "No server is currently available"}'),
+            _response(200, b"[]"),
+        ],
+    )
+
+    with patch.object(
+        stream.authenticator,
+        "get_next_auth_token",
+        wraps=stream.authenticator.get_next_auth_token,
+    ) as rotate:
+        response = _send_with_retries(stream)
+
+    assert response.status_code == 200
+    rotate.assert_not_called()
+    assert len(sent_tokens) == 2
+    assert sent_tokens[0] == sent_tokens[1]
+
+
+def test_rate_limit_rotates_the_token_one_time(repo_list_config):  # noqa: F811
+    """A 403 "rate limit exceeded" changes the token one time, then retries.
+
+    `validate_response` changes the token and `_request` puts the active token
+    on each attempt. A second change in a backoff handler goes back to the
+    token that has no calls left.
+    """
+    stream, sent_tokens = _stream_with_two_tokens(
+        repo_list_config,
+        [
+            _response(403, b'{"message": "API rate limit exceeded for user"}'),
+            _response(200, b"[]"),
+        ],
+    )
+
+    with patch.object(
+        stream.authenticator,
+        "get_next_auth_token",
+        wraps=stream.authenticator.get_next_auth_token,
+    ) as rotate:
+        response = _send_with_retries(stream)
+
+    assert response.status_code == 200
+    rotate.assert_called_once_with()
+    assert len(sent_tokens) == 2
+    assert sent_tokens[0] != sent_tokens[1]

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import email.utils
-import inspect
 import random
 import time
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -20,10 +19,8 @@ from tap_github.authenticator import GitHubTokenAuthenticator
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-    from types import FrameType
 
     import requests
-    from backoff.types import Details
     from singer_sdk.helpers.types import Context
 
 EMPTY_REPO_ERROR_STATUS = 409
@@ -481,26 +478,6 @@ class GitHubRestStream(RESTStream):
         if context is not None and "repo_id" in context:
             row["repo_id"] = context["repo_id"]
         return row
-
-    def backoff_handler(self, details: Details) -> None:
-        """Handle retriable error by swapping auth token."""
-        self.logger.info("Retrying request with different token")
-        # use python introspection to obtain the error object
-        # FIXME: replace this once https://github.com/litl/backoff/issues/158
-        # is fixed
-        exc = cast(
-            "FrameType",
-            cast("FrameType", cast("FrameType", inspect.currentframe()).f_back).f_back,
-        ).f_locals["e"]
-        if (
-            exc.response is not None
-            and exc.response.status_code == 403
-            and "rate limit exceeded" in str(exc.response.content)
-        ):
-            # we hit a rate limit, rotate token
-            prepared_request = details["args"][0]
-            self.authenticator.get_next_auth_token()
-            prepared_request.headers.update(self.authenticator.auth_headers or {})
 
     def backoff_max_tries(self) -> int:
         """Return the maximum number of retry attempts."""
