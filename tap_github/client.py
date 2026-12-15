@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import email.utils
-import inspect
 import random
 import time
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -20,7 +19,6 @@ from tap_github.authenticator import GitHubTokenAuthenticator
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-    from types import FrameType
 
     import requests
     from backoff.types import Details
@@ -485,15 +483,12 @@ class GitHubRestStream(RESTStream):
     def backoff_handler(self, details: Details) -> None:
         """Handle retriable error by swapping auth token."""
         self.logger.info("Retrying request with different token")
-        # use python introspection to obtain the error object
-        # FIXME: replace this once https://github.com/litl/backoff/issues/158
-        # is fixed
-        exc = cast(
-            "FrameType",
-            cast("FrameType", cast("FrameType", inspect.currentframe()).f_back).f_back,
-        ).f_locals["e"]
+        # backoff passes the exception in `details`, so frame introspection
+        # is not necessary. See https://github.com/litl/backoff/issues/158.
+        exc = details.get("exception")
         if (
-            exc.response is not None
+            isinstance(exc, RetriableAPIError)
+            and exc.response is not None
             and exc.response.status_code == 403
             and "rate limit exceeded" in str(exc.response.content)
         ):

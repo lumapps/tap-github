@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from bs4 import BeautifulSoup
@@ -961,3 +961,72 @@ def test_real_since_stream_is_not_filtered(repo_list_config):  # noqa: F811
         kept = list(stream.request_records(context))
 
     assert [row["sha"] for row in kept] == ["old", "new"]
+
+
+def _api_error(status_code: int, body: bytes) -> RetriableAPIError:
+    response = Response()
+    response.status_code = status_code
+    response._content = body
+    return RetriableAPIError(f"{status_code} Server Error", response)
+
+
+def test_retriable_error_is_retried_through_the_backoff_decorator(repo_list_config):  # noqa: F811
+    """A 503 goes through the real backoff decorator and the request runs again.
+
+    Before the fix, `backoff_handler` raised `KeyError: 'e'` here and the
+    extractor stopped on the first retriable error.
+    """
+    tap = TapGitHub(config=repo_list_config)
+    stream = tap.streams["pull_requests"]
+    error = _api_error(503, b'{"message": "No server is currently available"}')
+    calls = []
+
+    def flaky_request(prepared_request, context):
+        calls.append(prepared_request)
+        if len(calls) == 1:
+            raise error
+        return "ok"
+
+    with patch("backoff._sync.time.sleep"):
+        result = stream.request_decorator(flaky_request)(MagicMock(), None)
+
+    assert result == "ok"
+    assert len(calls) == 2
+
+
+def test_backoff_handler_rotates_token_on_rate_limit(repo_list_config):  # noqa: F811
+    """A 403 "rate limit exceeded" swaps the token on the prepared request."""
+    tap = TapGitHub(config=repo_list_config)
+    stream = tap.streams["pull_requests"]
+    authenticator = MagicMock()
+    authenticator.auth_headers = {"Authorization": "token next"}
+    stream._authenticator = authenticator
+    prepared_request = MagicMock()
+    prepared_request.headers = {"Authorization": "token previous"}
+    error = _api_error(403, b'{"message": "API rate limit exceeded for user"}')
+
+    stream.backoff_handler({"args": (prepared_request, None), "exception": error})
+
+    authenticator.get_next_auth_token.assert_called_once_with()
+    assert prepared_request.headers["Authorization"] == "token next"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _api_error(503, b'{"message": "No server is currently available"}'),
+        ConnectionResetError("connection reset by peer"),
+    ],
+    ids=["server-error", "error-without-response"],
+)
+def test_backoff_handler_keeps_token_on_other_errors(repo_list_config, error):  # noqa: F811
+    """Errors that are not a rate limit keep the token and do not raise."""
+    tap = TapGitHub(config=repo_list_config)
+    stream = tap.streams["pull_requests"]
+    authenticator = MagicMock()
+    stream._authenticator = authenticator
+    prepared_request = MagicMock()
+
+    stream.backoff_handler({"args": (prepared_request, None), "exception": error})
+
+    authenticator.get_next_auth_token.assert_not_called()
